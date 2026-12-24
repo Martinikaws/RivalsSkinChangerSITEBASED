@@ -172,6 +172,19 @@ end
 
 if game.GameId ~= 6035872082 then return end
 
+-- Matcha keeps globals across queue teleports. Raw addresses are only valid
+-- in the server that produced them, even when the Roblox build is unchanged.
+local currentLayoutVersion = select(2, pcall(getrbxversion))
+if type(currentLayoutVersion) ~= "string" or not currentLayoutVersion:find("^version%-") then currentLayoutVersion = "unknown" end
+if type(_G.__RSC_LAYOUT) ~= "table" or _G.__RSC_LAYOUT.job ~= game.JobId
+    or _G.__RSC_LAYOUT.version ~= currentLayoutVersion or _G.__RSC_LAYOUT.verified ~= true then
+    _G.__RSC_LAYOUT = nil
+end
+if _G.__RIVALS_SKY_WRITES_JOB ~= game.JobId then
+    _G.__RIVALS_SKY_WRITES = nil
+    _G.__RIVALS_SKY_WRITES_JOB = game.JobId
+end
+
 if type(_G.__RIVALS_SKIN_CHANGER_RESTORE) == "function" then
     pcall(_G.__RIVALS_SKIN_CHANGER_RESTORE)
 end
@@ -429,7 +442,7 @@ local OFF = {
     Parent = dumpOff("Instance", "Parent", 104),
     NameContainer = dumpOff("Instance", "NameContainer", 112),
     Children = dumpOff("Instance", "ChildrenStart", 120),
-    Transparency = dumpOff("BasePart", "Transparency", 288),
+    Transparency = dumpOff("BasePart", "Transparency", 288 - (currentLayoutVersion == "version-c1f9d027352b4852" and 8 or 0)),
     -- UI frames (the health bar)
     GuiColor = dumpOff("GuiObject", "BackgroundColor3", 0x530),
     GuiSize = dumpOff("GuiObject", "Size", 0x520),
@@ -524,6 +537,8 @@ local function loadUndo()
     local lines = {}
     for line in text:gmatch("[^\r\n]+") do lines[#lines + 1] = line end
     if lines[1] ~= SERVER_KEY then return nil end
+    -- the name check below reads self pointers: be sure this build still has them
+    if rd(wf.Address + 8) ~= wf.Address then return false end
     local function num(s) return s ~= "-" and tonumber(s) or nil end
     local state = {restores = {}, nameCopies = {}, floats = {}, wfAddr = wf.Address}
     for i = 2, #lines do
@@ -536,7 +551,11 @@ local function loadUndo()
                 origDefCtrl = num(f[6]), origSkinCtrl = num(f[7]), defAddr = num(f[8]), skinAddr = num(f[9]),
                 origDefNC = num(f[10]), origSkinNC = num(f[11]), origDefParent = num(f[12]), origSkinParent = num(f[13])}
         elseif tag == "N" and #f == 3 and num(f[2]) and num(f[3]) then
-            state.nameCopies[#state.nameCopies + 1] = {num(f[2]), num(f[3])}
+            -- Older versions saved data records as "N" too: only a slot inside a
+            -- live Instance (it points to itself at +8) is a name.
+            local inst = num(f[2]) - OFF.NameContainer
+            if rd(inst + 8) == inst then state.nameCopies[#state.nameCopies + 1] = {num(f[2]), num(f[3])} end
+        elseif tag == "D" then -- data records from an older version: never written back
         elseif tag == "F" and #f == 3 and num(f[2]) and num(f[3]) then
             state.floats[#state.floats + 1] = {num(f[2]), num(f[3])}
         else
@@ -619,7 +638,7 @@ do
         end
         local nc = prev.nameCopies or {}
         for i = #nc, 1, -1 do
-            if nc[i][2] then wr(nc[i][1], nc[i][2]) end
+            if nc[i][2] and not nc[i].data then wr(nc[i][1], nc[i][2]) end
         end
         local fl = prev.floats or {}
         for i = #fl, 1, -1 do
@@ -1594,7 +1613,7 @@ local function saveUndo()
             n(r.origDefCtrl), n(r.origSkinCtrl), n(r.defAddr), n(r.skinAddr), n(r.origDefNC), n(r.origSkinNC),
             n(r.origDefParent), n(r.origSkinParent)}, " ")
     end
-    for _, c in ipairs(nameCopies) do out[#out + 1] = "N " .. n(c[1]) .. " " .. n(c[2]) end
+    for _, c in ipairs(nameCopies) do if not c.data then out[#out + 1] = "N " .. n(c[1]) .. " " .. n(c[2]) end end
     for _, f in ipairs(floatRestores) do out[#out + 1] = "F " .. n(f[1]) .. " " .. string.format("%.9g", f[2]) end
     pcall(writefile, UNDO_FILE, table.concat(out, "\n") .. "\n")
 end
@@ -2156,7 +2175,7 @@ local function alignWeaponWings()
 
                 local uw1 = iv:FindFirstChild("Wing1")
                 local uw2 = iv:FindFirstChild("Wing2")
-                if uw1 and uw2 then
+                if uw1 and uw2 and wName == "Uzi" then
                     local idx1 = 1
                     for _, c in ipairs(uw1:GetChildren()) do
                         if c.ClassName == "MeshPart" or c.ClassName == "Part" then
@@ -2177,7 +2196,7 @@ local function alignWeaponWings()
 
                 local kw1 = iv:FindFirstChild("Wings1")
                 local kw2 = iv:FindFirstChild("Wings2")
-                if kw1 and kw2 then
+                if kw1 and kw2 and wName == "Katana" then
                     local idx1 = 1
                     for _, c in ipairs(kw1:GetChildren()) do
                         if c.ClassName == "MeshPart" or c.ClassName == "Part" then
@@ -2511,6 +2530,12 @@ end
 -- one module: its thread's header says where tt is; the right global state
 -- leads to a registry whose slot for this module holds a table.
 ROUTE.detectAt = function(ms)
+    local deadline = ROUTE.detectDeadline or (tick() + 3)
+    local function expired(trace)
+        if tick() <= deadline and game.JobId == ROUTE.detectJob then return false end
+        trace.stop = game.JobId ~= ROUTE.detectJob and "server changed during layout detection" or "layout detection timed out"
+        return true
+    end
     -- What was seen, for the debug copy ("why did detection fail").
     local trace = {}
     _G.__RSC_ROUTE_TRACE = trace
@@ -2546,6 +2571,7 @@ ROUTE.detectAt = function(ms)
         -- tables' memory, which a fill check catches).
         local bestKeys, bestNo, bestB = 0, nil, nil
         for _, no in ipairs({ROUTE.node, 0x18, 0x20, 0x10, 0x28}) do
+            if expired(trace) then return nil end
             local base = rd(t + no)
             if base and base > 0x10000 and base < 0x7fffffffffff then
                 for _, b in ipairs({tt == 0 and 6 or 4, 3, 4, 6, 5, 7, 2}) do
@@ -2559,6 +2585,7 @@ ROUTE.detectAt = function(ms)
                     if masked then
                         local keys, count = 0, math.min(2 ^ l, 256)
                         for i = 0, count - 1 do
+                            if i % 16 == 0 and expired(trace) then return nil end
                             local n = base + i * 32
                             local kp = rd(n + 16)
                             if (rint(n + 28) or 0) % 16 == TAG_STRING and kp and kp > 0x10000 then
@@ -2574,6 +2601,7 @@ ROUTE.detectAt = function(ms)
         if bestNo then return bestNo, bestB end
     end
     local function tryAt(g, x, y)
+        if expired(trace) then return false end
         local reg = rd(g + y)
         if not reg or reg < 0x10000 or rint(g + y + 12) ~= TAG_TABLE or rbyte(reg + tt) ~= TAG_TABLE then return false end
         trace.tagged = trace.tagged + 1
@@ -2581,7 +2609,8 @@ ROUTE.detectAt = function(ms)
         if not t then return false end
         trace.arrays = trace.arrays + 1
         local no, lsize = nodesOfTable(t)
-        if not no then trace.stop = "module table found but its nodes weren't" return false end
+        if not no then trace.stop = trace.stop or "module table found but its nodes weren't" return false end
+        if expired(trace) then return false end
         -- Slot 3 or a wrong layout can still land on some other table with
         -- string keys (Luau keeps its own there), so a module we know must
         -- hold its known key.
@@ -2589,16 +2618,19 @@ ROUTE.detectAt = function(ms)
         if expect then
             local base, l, found = rd(t + no), rbyte(t + lsize), false
             for i = 0, math.min(2 ^ (l or 0), 256) - 1 do
+                if i % 16 == 0 and expired(trace) then return false end
                 local kp = base and rd(base + i * 32 + 16)
                 local ok, k = pcall(mrd, "string", (kp or 0) + 24)
                 if ok and k == expect then found = true break end
             end
             if not found then trace.stop = "a table was found, but not " .. ms.Name .. "'s" return false end
         end
+        if expired(trace) then return false end
         ROUTE.tt, ROUTE.globalState, ROUTE.registry, ROUTE.lsize = tt, x, y, lsize
         ROUTE.sizearray, ROUTE.array, ROUTE.node, ROUTE.ok = so, ao, no, true
         _G.__RSC_LAYOUT = {tt = tt, globalState = x, registry = y, lsize = lsize, sizearray = so, array = ao, node = no,
-            thread = ROUTE.thread, slot = ROUTE.slot, tagThread = TAG_THREAD}
+            thread = ROUTE.thread, slot = ROUTE.slot, tagThread = TAG_THREAD,
+            job = game.JobId, version = currentLayoutVersion, verified = true}
         print(string.format("[RivalsSkinChanger] Memory layout: type byte +%d, global state +0x%x, registry +0x%x, size byte +%d, array +0x%x/+%d, nodes +0x%x",
             tt, x, y, lsize, ao, so, no))
         return true
@@ -2615,6 +2647,7 @@ ROUTE.detectAt = function(ms)
     if full then ROUTE.nextFull = tick() + 10 end
     for pass = 1, full and 2 or 1 do
         for index, x in ipairs(xs) do
+            if expired(trace) then return false end
             if index > 1 and index % 8 == 0 then pcall(task.wait) end
             local g = rd(thread + x)
             if g and g > 0x10000 and g < 0x7fffffffffff then
@@ -2623,6 +2656,7 @@ ROUTE.detectAt = function(ms)
                     if tryAt(g, x, ROUTE.registry) then return true end
                 else
                     for y = 0, 0x1000, 8 do
+                        if y % 0x80 == 0 and expired(trace) then return false end
                         if y > 0 and y % 0x400 == 0 then pcall(task.wait) end
                         if tryAt(g, x, y) then return true end
                     end
@@ -2640,12 +2674,15 @@ end
 -- ModuleScript is tried with the slot a few bytes after it; no thread at all
 -- means the game hasn't loaded the module yet.
 ROUTE.detect = function(ms)
+    if ROUTE.nextDetect and tick() < ROUTE.nextDetect then return false end
+    ROUTE.detectJob, ROUTE.detectDeadline = game.JobId, tick() + 3
     if ROUTE.detectAt(ms) then return true end
     local a = ms and ms.Address
     if not a then return false end
     local th0, sl0 = ROUTE.thread, ROUTE.slot
     local tried, anyThread = {[th0 .. ":" .. sl0] = true}, false
     for th = 0x100, 0x200, 8 do
+        if tick() > ROUTE.detectDeadline or game.JobId ~= ROUTE.detectJob then break end
         local p = rd(a + th)
         local isThread = false
         if p and p > 0x10000 and p < 0x7fffffffffff then
@@ -2668,6 +2705,7 @@ ROUTE.detect = function(ms)
         end
     end
     ROUTE.thread, ROUTE.slot = th0, sl0
+    ROUTE.nextDetect = tick() + 10
     if not anyThread then (_G.__RSC_ROUTE_TRACE or {}).stop = "no thread/slot on the module" end
     return false
 end
@@ -2686,14 +2724,15 @@ ROUTE.apply = function(lay, from)
     if type(lay.thread) == "number" and type(lay.slot) == "number" then ROUTE.thread, ROUTE.slot = lay.thread, lay.slot end
     ROUTE.ok = true
     _G.__RSC_LAYOUT = {tt = lay.tt, globalState = lay.globalState, registry = lay.registry, lsize = lay.lsize,
-        sizearray = lay.sizearray, array = lay.array, node = lay.node, thread = ROUTE.thread, slot = ROUTE.slot, tagThread = TAG_THREAD}
+        sizearray = lay.sizearray, array = lay.array, node = lay.node, thread = ROUTE.thread, slot = ROUTE.slot,
+        tagThread = TAG_THREAD, job = game.JobId, version = currentLayoutVersion, verified = true}
     print(string.format("[RivalsSkinChanger] Memory layout (%s): type byte +%d, global state +0x%x, registry +0x%x, size byte +%d, array +0x%x/+%d, nodes +0x%x",
         from, lay.tt, lay.globalState, lay.registry, lay.lsize, lay.array, lay.sizearray, lay.node))
 end
 -- The module table a layout leads to, or nil.
 ROUTE.tableWith = function(ms, lay)
-    local thread = rd(ms.Address + ROUTE.thread)
-    local slot = rint(ms.Address + ROUTE.slot)
+    local thread = rd(ms.Address + (lay.thread or ROUTE.thread))
+    local slot = rint(ms.Address + (lay.slot or ROUTE.slot))
     if not thread or thread < 0x10000 or not slot or slot < 1 or rbyte(thread + lay.tt) ~= TAG_THREAD then return nil end
     local g = rd(thread + lay.globalState)
     local reg = g and g > 0x10000 and rd(g + lay.registry)
@@ -2718,19 +2757,20 @@ ROUTE.valueOf = function(t, lay, key)
 end
 ROUTE.useSaved = function(ms)
     if ROUTE.triedSaved then return false end
-    -- Right after joining the game may not have loaded the module yet (no
-    -- thread or registry slot): that says nothing about the layout, so it's
-    -- tried again on the next call instead of being called wrong.
-    local th, sl = rd(ms.Address + ROUTE.thread), rint(ms.Address + ROUTE.slot)
+    local okF, raw = pcall(function() local f = ROUTE.savedFile() return isfile(f) and readfile(f) or nil end)
+    if not okF or type(raw) ~= "string" then ROUTE.triedSaved = true return false end
+    local okJ, lay = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
+    if not okJ or type(lay) ~= "table" then ROUTE.triedSaved = true return false end
+    for _, k in ipairs(ROUTE.FIELDS) do
+        if type(lay[k]) ~= "number" then ROUTE.triedSaved = true return false end
+    end
+    -- Check the module using the offsets saved with this layout. A module
+    -- still loading is inconclusive, so retry on the next call.
+    local th, sl = rd(ms.Address + (lay.thread or ROUTE.thread)), rint(ms.Address + (lay.slot or ROUTE.slot))
     if not th or th < 0x10000 or not sl or sl < 1 then return false end
     local _, threadTag = ROUTE.threadTagAt(th)
     if threadTag then ROUTE.useTags(threadTag) end
     ROUTE.triedSaved = true
-    local okF, raw = pcall(function() local f = ROUTE.savedFile() return isfile(f) and readfile(f) or nil end)
-    if not okF or type(raw) ~= "string" then return false end
-    local okJ, lay = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
-    if not okJ or type(lay) ~= "table" then return false end
-    for _, k in ipairs(ROUTE.FIELDS) do if type(lay[k]) ~= "number" then return false end end
     local t = ROUTE.tableWith(ms, lay)
     if not t or not ROUTE.valueOf(t, lay, "ViewModels") then
         print("[RivalsSkinChanger] The saved memory layout for this Roblox build no longer fits - looking again")
@@ -2972,10 +3012,11 @@ local function cwUndo()
     for i = #(type(undo) == "table" and undo or {}), 1, -1 do
         local u = undo[i]
         local okN, now = pcall(mrd, u[1], u[2])
-        if okN and now == u[4] then pcall(mwr, u[1], u[2], u[3]) end
+        -- never a Lua data pointer: what it pointed to may have been freed
+        if okN and now == u[4] and u[1] ~= "uintptr_t" then pcall(mwr, u[1], u[2], u[3]) end
     end
 end
-local function applyCustomWraps(cos, cache)
+local function applyCustomWraps(cos, cache, stale)
     if Delta.changed then
         local touched = false
         for k in pairs(Delta.changed) do if k:match("^customwrap") or k:match("^wrap:") then touched = true; break end end
@@ -3010,16 +3051,38 @@ local function applyCustomWraps(cos, cache)
         end
         return out
     end
+    -- Pointer writes are never undone, so a slot written over is no source.
+    local writes = _G.__RSC_DATA_WRITES
+    local function holds(slot, name)
+        local w = writes[slot]
+        return w ~= nil and w[1] == name and rd(slot) == w[2]
+    end
+    local function ownSlot(name, field)
+        local any = false
+        for _, g in ipairs(groupsOf(name)) do
+            local slot = g[field]
+            if slot then
+                any = true
+                local w = writes[slot]
+                if not (w and rd(slot) == w[2]) then return slot, any end
+            end
+        end
+        return nil, any
+    end
+    local function put(slot, value, name, group)
+        if writes[slot] or rd(slot) ~= value then writes[slot] = {name, value, group} end
+        cwWrite("uintptr_t", slot, value)
+    end
     for n, cw in pairs(cfg) do
         local base = cwBase(n, cw)
         local groups = base and groupsOf(base) or {}
         local pat = tostring(cw.pattern or "")
-        local patStr
-        if pat ~= "" and pat:lower() ~= "none" then
-            for _, g in ipairs(groupsOf(pat)) do
-                if g.Textures then patStr = rd(g.Textures) break end
-            end
-            if not patStr then print("[RivalsSkinChanger] Custom wrap " .. n .. ": " .. pat .. " has no pattern to borrow") end
+        local patStr, patFound
+        local usePat = pat ~= "" and pat:lower() ~= "none"
+        if usePat then
+            local slot, any = ownSlot(pat, "Textures")
+            patStr, patFound = slot and rd(slot), any
+            if not patFound then print("[RivalsSkinChanger] Custom wrap " .. n .. ": " .. pat .. " has no pattern to borrow") end
         end
         local done = 0
         for i = 1, 3 do
@@ -3031,12 +3094,24 @@ local function applyCustomWraps(cos, cache)
                     for c = 0, 2 do cwWrite("float", ud + 16 + c * 4, tonumber(hex:sub(c * 2 + 1, c * 2 + 2), 16) / 255) end
                 end
                 local src = CW_MATERIALS[tostring(cw["material" .. i] or ""):lower()]
-                local from = src and groupsOf(src)[1]
-                local mat = from and from.Material and rd(from.Material)
-                if mat and mat > 0x10000 and g.Material then cwWrite("uintptr_t", g.Material, mat) end
+                if src and g.Material and not holds(g.Material, src) then
+                    local slot, any = ownSlot(src, "Material")
+                    local mat = slot and rd(slot)
+                    if mat and mat > 0x10000 then
+                        put(g.Material, mat, src, "customwrap" .. n)
+                    elseif any and not slot then
+                        stale[#stale + 1] = tostring(cw["material" .. i])
+                    end
+                end
                 local tr = tonumber(cw["transparency" .. i])
                 if tr and tr >= 0 and tr <= 1 and g.Transparency then cwWrite("double", g.Transparency, tr) end
-                if patStr and patStr > 0x10000 and g.Textures then cwWrite("uintptr_t", g.Textures, patStr) end
+                if usePat and g.Textures and not holds(g.Textures, pat) then
+                    if patStr and patStr > 0x10000 then
+                        put(g.Textures, patStr, pat, "customwrap" .. n)
+                    elseif patFound and not patStr then
+                        stale[#stale + 1] = pat
+                    end
+                end
                 done = done + 1
             end
         end
@@ -3065,17 +3140,63 @@ local function syncSkinData(pairList, wrapPairs, cache)
         end
     end
 
+    -- What this server's data slots were given: slot -> {source name, value,
+    -- config group, the slot's own value (compared only, never written back)}. Nothing is written back, so it outlives each run.
+    local writes = _G.__RSC_DATA_WRITES
+    if type(writes) ~= "table" or writes.job ~= game.JobId then
+        writes = {job = game.JobId}
+        _G.__RSC_DATA_WRITES = writes
+    end
+    local stale, pending = {}, {}
+    -- Plans one pair's writes. Every source is read before the pass writes any.
+    -- false when a source slot no longer holds its own data
+    local function copyData(dst, src, vals, name)
+        local todo = {}
+        for j = 1, 4 do
+            if dst[j] and vals[j] and vals[j] ~= 0 then
+                local w, from, now = writes[dst[j]], writes[src[j]], rd(dst[j])
+                if not (w and w[1] == name and now == w[2]) then
+                    if not (from and from[2] ~= from[4] and rd(src[j]) == from[2]) then
+                        todo[#todo + 1] = {dst = dst[j], src = src[j], value = vals[j], name = name, group = Delta.group}
+                    elseif now ~= from[4] then -- not already showing the source's own data
+                        stale[#stale + 1] = name
+                        return false
+                    end
+                end
+            end
+        end
+        for _, t in ipairs(todo) do pending[#pending + 1] = t end
+        return true
+    end
+    local function flush()
+        while #pending > 0 do
+            -- a slot another write still copies goes last, so its old data stays referenced
+            local pick = 1
+            for i, t in ipairs(pending) do
+                local read = false
+                for _, u in ipairs(pending) do
+                    if u ~= t and u.src == t.dst then read = true break end
+                end
+                if not read then pick = i break end
+            end
+            local t = table.remove(pending, pick)
+            local w, now = writes[t.dst], rd(t.dst)
+            if w or now ~= t.value then
+                writes[t.dst] = {t.name, t.value, t.group, (w and now == w[2]) and w[4] or now}
+            end
+            Delta.group = t.group
+            Delta.write(t.dst, t.value)
+        end
+    end
+
     local synced, missed = 0, {}
     for _, p in ipairs(pairList) do
         Delta.group = p.group
         local d, k = viewModelSlots(p[1]), viewModelSlots(p[2])
         local vals = k and {rd(k[1]), rd(k[2]), k[3] and rd(k[3]), k[4] and rd(k[4])}
         if d and vals and vals[1] and vals[2] and vals[1] ~= 0 and vals[2] ~= 0 then
-
-            for j = 1, 4 do
-                if d[j] and vals[j] and vals[j] ~= 0 then Delta.write(d[j], vals[j]) end
-            end
-            synced = synced + 1
+            -- One way only: the target's slots must keep the only reference to its data.
+            if copyData(d, k, vals, p[2]) then synced = synced + 1 end
         else
             missed[#missed + 1] = p[2]
         end
@@ -3092,13 +3213,23 @@ local function syncSkinData(pairList, wrapPairs, cache)
         local targetGroups = targetSlot and rd(targetSlot)
         if ownedSlot and targetGroups and targetGroups ~= 0 and ownedSlot ~= targetSlot then
             Delta.group = "wrap:" .. p[1]
-            Delta.write(ownedSlot, targetGroups)
-            wrapsApplied = wrapsApplied + 1
+            if copyData({ownedSlot}, {targetSlot}, {targetGroups}, p[2]) then wrapsApplied = wrapsApplied + 1 end
         else
             wrapsMissed[#wrapsMissed + 1] = p[1] .. "=" .. p[2]
         end
     end
-    pcall(applyCustomWraps, cos, cache)
+    flush()
+    pcall(applyCustomWraps, cos, cache, stale)
+    local names, seen = {}, {}
+    for _, name in ipairs(stale) do
+        if not seen[name] then names[#names + 1], seen[name] = name, true end
+    end
+    local line = table.concat(names, ", ")
+    -- once per sync, retries included (Delta.sync clears cache.told)
+    if line ~= "" and cache.told ~= line then
+        cache.told = line
+        print("[RivalsSkinChanger] Rejoin to use: " .. line)
+    end
     local note = (#missed > 0) and ("not found: " .. table.concat(missed, ", ")) or err
     return synced, note, wrapsApplied, wrapsMissed, missed
 end
@@ -3529,6 +3660,83 @@ local function applySkinSwapper()
                             if defMod and not skinMod and not ownedSwap then
                                 table.insert(skippedNoScript, weaponName .. "=" .. skinTarget)
                             elseif swapTwoWay(defModel, skinModel, wf) then
+                                -- Unreleased: it plays the plain rifle's animations, which
+                                -- don't move the wings, so the game leaves them on the camera.
+                                -- Inside Body they're welded to the gun instead; each trades
+                                -- places with a doubled smoke emitter (smoke/smokeb, f1/f1b).
+                                if skinTarget == "Arch Energy Rifle" then
+                                    local body, host = skinModel:FindFirstChild("Body"), nil
+                                    for _, c in ipairs(body and body:GetChildren() or {}) do
+                                        local mid = c:FindFirstChild("middle")
+                                        if mid and mid:FindFirstChild("smokeb") and mid:FindFirstChild("f1b") then host = mid end
+                                    end
+                                    -- The game places every part relative to the model's first
+                                    -- child, so Body goes first, like on the plain rifle.
+                                    local top = skinModel:GetChildren()[1]
+                                    local s1 = host and top.Name ~= "Body" and findSlotAddress(top, skinModel)
+                                    local s2 = s1 and findSlotAddress(body, skinModel)
+                                    if s2 then
+                                        local r = {group = Delta.group, defSlot = s1, skinSlot = s2, origDefInst = rd(s1), origSkinInst = rd(s2),
+                                            origDefCtrl = rd(s1 + 8), origSkinCtrl = rd(s2 + 8)}
+                                        table.insert(memoryRestores, r)
+                                        wr(s1, r.origSkinInst) wr(s1 + 8, r.origSkinCtrl)
+                                        wr(s2, r.origDefInst) wr(s2 + 8, r.origDefCtrl)
+                                    end
+                                    for wing, marker in pairs(host and {Wing1 = "smokeb", Wing2 = "f1b"} or {}) do
+                                        local w = skinModel:FindFirstChild(wing)
+                                        local mesh, spot = w and w:FindFirstChild("MeshPart"), host:FindFirstChild(marker)
+                                        if mesh and spot and spot.ClassName == "ParticleEmitter" and swapTwoWay(mesh, spot, w) then
+                                            -- The wing's beams hang on its Primary, at the mesh's own
+                                            -- CFrame: the mesh takes over that list of children.
+                                            local base = w:FindFirstChild("Primary")
+                                            local kids = base and base:GetChildren() or {}
+                                            local from, to = base and base.Address + OFF.Children, mesh.Address + OFF.Children
+                                            if #kids > 0 and rd(to) == 0 then
+                                                local r = {group = Delta.group, defSlot = from, skinSlot = to, origDefInst = rd(from), origSkinInst = 0,
+                                                    origDefCtrl = rd(from + 8), origSkinCtrl = 0}
+                                                table.insert(memoryRestores, r)
+                                                for _, kid in ipairs(kids) do
+                                                    table.insert(memoryRestores, {group = Delta.group, defAddr = kid.Address, origDefParent = base.Address})
+                                                end
+                                                wr(to, r.origDefInst) wr(to + 8, r.origDefCtrl)
+                                                wr(from, 0) wr(from + 8, 0)
+                                                for _, kid in ipairs(kids) do wr(kid.Address + OFF.Parent, mesh.Address) end
+                                            end
+                                        end
+                                    end
+                                    -- It has no beam of its own and fires the plain rifle's cyan
+                                    -- one: that turns the green of its wing beams. Matched by the
+                                    -- cyan itself, so nothing else is written on another build.
+                                    local shot = not ownedSwap and mi and mi:FindFirstChild("EnergyBeamTracerEffect")
+                                    for _, part in ipairs(shot and shot:GetDescendants() or {}) do
+                                        local function paint(at, r, g, b, to)
+                                            local is = {}
+                                            for i = 1, 3 do
+                                                local ok, v = pcall(mrd, "float", at + i * 4 - 4)
+                                                if not ok or not v or math.abs(v - ({r, g, b})[i]) > 0.002 then return end
+                                                is[i] = v
+                                            end
+                                            for i = 1, 3 do
+                                                floatRestores[#floatRestores + 1] = {at + i * 4 - 4, is[i], group = Delta.group}
+                                                pcall(mwr, "float", at + i * 4 - 4, to[i])
+                                            end
+                                        end
+                                        if part.ClassName == "Beam" then
+                                            -- These beams are drawn at up to 10x brightness, where the wing's
+                                            -- green clips to cyan: a purer green, divided by that brightness.
+                                            local k = ({laser1 = 4, smoke1 = 10, smoke2 = 4})[part.Name] or 1
+                                            local to = {0.08 / k, math.min(1.3 / k, 1), 0.5 / k}
+                                            for off = 0x80, 0x260, 8 do
+                                                local keys = rd(part.Address + off)
+                                                if keys and keys > 0x10000000000 and keys < 0x7FFFFFFFFFFF then
+                                                    paint(keys + 4, 0.2431, 0.9882, 1, to) paint(keys + 24, 0.2431, 0.9882, 1, to)
+                                                end
+                                            end
+                                        elseif part.ClassName == "PointLight" then
+                                            for off = 0x80, 0xC0, 4 do paint(part.Address + off, 0.0745, 0.5686, 1, {0, 0.565, 0.255}) end -- a light is 0xE0 long: further is its neighbour
+                                        end
+                                    end
+                                end
                                 swappedCount = swappedCount + 1
                                 table.insert(skinDataPairs, {srcName, skinTarget, group = Delta.group})
                                 if defMod and skinMod then
@@ -4111,9 +4319,11 @@ local SKYBOX_PRESETS = {
     ["xen"] = {"138521026317896", "93370270064161", "77429040495782", "124709280024255", "117416468013692", "98120283931640"},
     ["zen end"] = {"109470247657976", "118949631704099", "122702664050796", "139189653780112", "125062544262187", "85640581945708"},
 }
-local SKYBOX_FACES = {{"bk", dumpOff("Sky", "SkyboxBk", 0xe8)}, {"dn", dumpOff("Sky", "SkyboxDn", 0x118)},
-    {"ft", dumpOff("Sky", "SkyboxFt", 0x148)}, {"lf", dumpOff("Sky", "SkyboxLf", 0x178)},
-    {"rt", dumpOff("Sky", "SkyboxRt", 0x1a8)}, {"up", dumpOff("Sky", "SkyboxUp", 0x1d8)}}
+-- Live c1f9d027 Sky strings moved eight bytes earlier than the built-in layout.
+OFF.skyShift = currentLayoutVersion == "version-c1f9d027352b4852" and 8 or 0
+local SKYBOX_FACES = {{"bk", dumpOff("Sky", "SkyboxBk", 0xe8 - OFF.skyShift)}, {"dn", dumpOff("Sky", "SkyboxDn", 0x118 - OFF.skyShift)},
+    {"ft", dumpOff("Sky", "SkyboxFt", 0x148 - OFF.skyShift)}, {"lf", dumpOff("Sky", "SkyboxLf", 0x178 - OFF.skyShift)},
+    {"rt", dumpOff("Sky", "SkyboxRt", 0x1a8 - OFF.skyShift)}, {"up", dumpOff("Sky", "SkyboxUp", 0x1d8 - OFF.skyShift)}}
 
 local function skyboxAssetId(v)
     v = tostring(v):match("^%s*(.-)%s*$")
@@ -5180,15 +5390,17 @@ local function startSpoof(conf)
 end
 
 -- Lighting
+-- Live c1f9d027 Lighting floats and colors moved from the built-in layout.
+OFF.lightShift = currentLayoutVersion == "version-c1f9d027352b4852" and 4 or 0
 local LIGHTING_FIELDS = {
-    brightness = {off = dumpOff("Lighting", "Brightness", 0x108), key = "Brightness"},
-    exposure = {off = dumpOff("Lighting", "ExposureCompensation", 0x114), key = "ExposureCompensation"},
-    diffuse = {off = dumpOff("Lighting", "EnvironmentDiffuseScale", 0x10c), key = "EnvironmentDiffuseScale"},
-    specular = {off = dumpOff("Lighting", "EnvironmentSpecularScale", 0x110), key = "EnvironmentSpecularScale"},
+    brightness = {off = dumpOff("Lighting", "Brightness", 0x108 - OFF.lightShift), key = "Brightness"},
+    exposure = {off = dumpOff("Lighting", "ExposureCompensation", 0x114 - OFF.lightShift), key = "ExposureCompensation"},
+    diffuse = {off = dumpOff("Lighting", "EnvironmentDiffuseScale", 0x10c - OFF.lightShift), key = "EnvironmentDiffuseScale"},
+    specular = {off = dumpOff("Lighting", "EnvironmentSpecularScale", 0x110 - OFF.lightShift), key = "EnvironmentSpecularScale"},
     shadowsoftness = {off = nil, key = "ShadowSoftness"},
-    ambient = {off = dumpOff("Lighting", "Ambient", 0xc0), key = "Ambient", color = true},
-    outdoor = {off = dumpOff("Lighting", "OutdoorAmbient", 0xf0), key = "OutdoorAmbient", color = true},
-    fogcolor = {off = dumpOff("Lighting", "FogColor", 0xe4), key = "FogColor", color = true}
+    ambient = {off = dumpOff("Lighting", "Ambient", 0xc0 - OFF.lightShift * 2), key = "Ambient", color = true},
+    outdoor = {off = dumpOff("Lighting", "OutdoorAmbient", 0xf0 - OFF.lightShift), key = "OutdoorAmbient", color = true},
+    fogcolor = {off = dumpOff("Lighting", "FogColor", 0xe4 - OFF.lightShift), key = "FogColor", color = true}
 }
 local LIGHTING_PRESETS = {
     ["dark"] = {brightness = 0.35, exposure = -1.3, diffuse = 0.15, specular = 0.2, ambient = 0.02, outdoor = 0.03, fogcolor = 0.02},
@@ -5479,8 +5691,8 @@ local function applyLighting(conf, cache)
     end
     if not fieldsFit then
         return 0, (profiles > 0)
-            and ("set on " .. profiles .. " lighting profiles, from the next map load (the Lighting offsets don't fit this Roblox build)")
-            or "left as it is: the Lighting offsets don't fit this Roblox build and no lighting profiles were found"
+            and ("couldn't set live Lighting: offsets don't fit this Roblox build; set on " .. profiles .. " lighting profiles from the next map load")
+            or "couldn't set Lighting: offsets don't fit this Roblox build and no lighting profiles were found"
     end
     return applied, (profiles > 0) and ("kept across map changes on " .. profiles .. " lighting profiles")
         or "applied to the current area only (lighting profiles not found)"
@@ -5521,6 +5733,7 @@ end
 if not QUICK then pcall(cwUndo) end
 local wrapPairs = readWrapPairs()
 Delta.sync = function(wrapPairs)
+dictCache.told = nil
 if ENABLE_SKIN_DATA_SYNC and not QUICK and (#skinDataPairs > 0 or #wrapPairs > 0 or next(_G.__RSC_CW_CFG or {}) ~= nil) then
     print("[RivalsSkinChanger] Applying skin animations, offsets, icons" .. (#wrapPairs > 0 and " + wraps" or "") .. "...")
     local tSync = tick()
@@ -5694,7 +5907,8 @@ local function applyTracersEffect()
         -- Proto layouts: build 2c6fd5e, 4ea8e85, 5a21b87, 9ac8595, 11f155f3, cec3ad5, 02c37bc, then the older one.
         -- Every layout is tried for an exact 800 first, so a stray constant on
         -- a wrong layout can't pass for an earlier run's speed.
-        local PATHS = {{0x10, 0x70}, {0x38, 0x28}, {0x58, 0x80}, {0x30, 0x48}, {0x18, 0x20}, {0x48, 0x20}, {0x28, 0x48}, {0x20, 0x38, 8}}
+        -- Live c1f9d027 uses child protos +0x18 and their constants +0x48.
+        local PATHS = {{0x18, 0x48}, {0x10, 0x70}, {0x38, 0x28}, {0x58, 0x80}, {0x30, 0x48}, {0x18, 0x20}, {0x48, 0x20}, {0x28, 0x48}, {0x20, 0x38, 8}}
         local k
         for pass = 1, 2 do
             for _, pth in ipairs(PATHS) do
@@ -5975,21 +6189,25 @@ applyTracersEffect()
 -- Your first-person arms are two parts with a SpecialMesh each; the game hides
 -- them for VR by setting the mesh's Scale to zero. The same is done here for
 -- the weapons in [NoHands]: the scale is written in memory, then the part's
--- Size is changed (a real property change) so the arm is drawn again with it.
--- Arms are handled as their weapon comes out, and put back the same way.
+-- Size is changed as each weapon comes out. When every weapon is selected,
+-- the arm template the game clones from is hidden too.
 local function applyNoHandsEffect()
     _G.__RIVALS_NOHANDS = (_G.__RIVALS_NOHANDS or 0) + 1
     local token = _G.__RIVALS_NOHANDS
     if _G.__RIVALS_NOHANDS_CONN then pcall(function() _G.__RIVALS_NOHANDS_CONN:Disconnect() end) end
     _G.__RIVALS_NOHANDS_CONN = nil
 
-    local MESH_SCALE = dumpOff("SpecialMesh", "Scale", 0xB4) -- SpecialMesh.Scale, three floats
+    local MESH_SCALE = dumpOff("SpecialMesh", "Scale", currentLayoutVersion == "version-c1f9d027352b4852" and 0xAC or 0xB4) -- SpecialMesh.Scale, three floats
     local ARM_SIZE, TINY = Vector3.new(1.8, 0.45, 0.45), Vector3.new(0.001, 0.001, 0.001)
     local job = game.JobId
     -- What was hidden, kept across runs (same server) so it can be put back:
     -- mesh address -> its scale.
     local hidden = _G.__RIVALS_NOHANDS_HIDDEN
     if type(hidden) ~= "table" or hidden.job ~= job then hidden = {job = job, scales = {}, any = false} end
+    hidden.transparencies = hidden.transparencies or {}
+    hidden.sizes = hidden.sizes or {}
+    hidden.offsets = hidden.offsets or {}
+    hidden.versions = hidden.versions or {}
     _G.__RIVALS_NOHANDS_HIDDEN = hidden
 
     local conf = {}
@@ -6010,11 +6228,41 @@ local function applyNoHandsEffect()
         local ok3, z = pcall(mrd, "float", a + MESH_SCALE + 8)
         if ok and ok2 and ok3 and x and y and z then return x, y, z end
     end
+    local function setScaleAt(at, x, y, z)
+        local values = {x, y, z}
+        for i, v in ipairs(values) do pcall(mwr, "float", at + (i - 1) * 4, v) end
+        for i, v in ipairs(values) do
+            local ok, back = pcall(mrd, "float", at + (i - 1) * 4)
+            if not ok or type(back) ~= "number" or not (math.abs(back - v) < 1e-4) then return false end
+        end
+        return true
+    end
     local function setScale(mesh, x, y, z)
-        local a = mesh.Address
-        pcall(mwr, "float", a + MESH_SCALE, x)
-        pcall(mwr, "float", a + MESH_SCALE + 4, y)
-        pcall(mwr, "float", a + MESH_SCALE + 8, z)
+        return setScaleAt(mesh.Address + MESH_SCALE, x, y, z)
+    end
+    local function hidePart(part, hide)
+        if not part then return end
+        local key = part.Address
+        local ok, transparency = pcall(mrd, "float", key + OFF.Transparency)
+        local okP, live = pcall(function() return part.Transparency end)
+        if not ok or type(transparency) ~= "number" or transparency ~= transparency or transparency < 0 or transparency > 1
+            or not okP or type(live) ~= "number" or live ~= live or live < 0 or live > 1
+            or math.abs(transparency - live) > 1e-3 then return end
+        if hide and transparency < 1 then
+            if hidden.transparencies[key] == nil then hidden.transparencies[key] = transparency end
+            hidden.any = true
+            pcall(mwr, "float", key + OFF.Transparency, 1)
+        elseif not hide and hidden.transparencies[key] ~= nil then
+            local original = hidden.transparencies[key]
+            if transparency == 1 then
+                local wrote = pcall(mwr, "float", key + OFF.Transparency, original)
+                local okB, back = pcall(mrd, "float", key + OFF.Transparency)
+                if wrote and okB and type(back) == "number" and back == back
+                    and math.abs(back - original) < 1e-4 then hidden.transparencies[key] = nil end
+            elseif math.abs(transparency - original) < 1e-4 then
+                hidden.transparencies[key] = nil
+            end
+        end
     end
     local function pass()
         local vmf = workspace:FindFirstChild("ViewModels")
@@ -6023,27 +6271,41 @@ local function applyNoHandsEffect()
             local hide = wanted(vm.Name)
             for _, armName in ipairs({"LeftArm", "RightArm"}) do
                 local arm = vm:FindFirstChild(armName)
+                hidePart(arm, hide)
                 local mesh = arm and arm:FindFirstChild("Mesh")
                 if mesh and mesh.ClassName == "SpecialMesh" then
                     local x, y, z = scaleOf(mesh)
                     local key = mesh.Address
                     if hide and x and (x ~= 0 or y ~= 0 or z ~= 0) then
                         -- a sane scale only: anything else isn't the field it was
-                        if x > 0 and x < 20 and y > 0 and y < 20 and z > 0 and z < 20 then
-                            hidden.scales[key], hidden.any = {x, y, z}, true
+                        if x > 0 and x < 20 and y > 0 and y < 20 and z > 0 and z < 20
+                            and (not hidden.scales[key] or (hidden.offsets[key] == MESH_SCALE
+                                and hidden.versions[key] == currentLayoutVersion)) then
+                            if not hidden.scales[key] then
+                                hidden.scales[key], hidden.sizes[key] = {x, y, z}, arm.Size
+                            end
+                            hidden.offsets[key], hidden.versions[key], hidden.any = MESH_SCALE, currentLayoutVersion, true
                             setScale(mesh, 0, 0, 0)
                             pcall(function() arm.Size = TINY end)
                         end
-                    elseif not hide and x == 0 and y == 0 and z == 0 and hidden.scales[key] then
+                    elseif not hide and hidden.scales[key]
+                        and hidden.offsets[key] == MESH_SCALE and hidden.versions[key] == currentLayoutVersion then
                         local sc = hidden.scales[key]
-                        hidden.scales[key] = nil
-                        setScale(mesh, sc[1], sc[2], sc[3])
-                        pcall(function() arm.Size = ARM_SIZE end)
+                        if setScale(mesh, sc[1], sc[2], sc[3]) then
+                            local target = hidden.sizes[key] or ARM_SIZE
+                            local okS = pcall(function() arm.Size = target end)
+                            local okR, size = pcall(function() return arm.Size end)
+                            if okS and okR and size and math.abs(size.X - target.X) < 1e-4
+                                and math.abs(size.Y - target.Y) < 1e-4 and math.abs(size.Z - target.Z) < 1e-4 then
+                                hidden.scales[key], hidden.sizes[key], hidden.offsets[key], hidden.versions[key] = nil, nil, nil, nil
+                            end
+                        end
                     end
                 end
                 -- The wrapped arm (shown instead when a wrap covers the arms) is a
                 -- MeshPart, which follows its Size.
                 local wrapped = vm:FindFirstChild(armName .. "Wrapped")
+                hidePart(wrapped, hide)
                 if wrapped and wrapped.ClassName == "MeshPart" then
                     local okS, size = pcall(function() return wrapped.Size end)
                     if okS and size then
@@ -6061,6 +6323,75 @@ local function applyNoHandsEffect()
 
     local any = false
     for _, v in pairs(conf) do if v == true then any = true end end
+    local hideTemplate = conf.all == true
+    for _, v in pairs(conf) do if v == false then hideTemplate = false end end
+    -- The game clones new arms from this template, so every weapon can be
+    -- hidden at the source. The mesh holds Scale (.45) then VertexColor (1).
+    local templateHidden = false
+    -- Checked even with No Hands off: after a Matcha restart nothing remembers
+    -- that the template is still hidden.
+    pcall(function()
+        local root = LP:FindFirstChild("PlayerScripts"):FindFirstChild("Assets"):FindFirstChild("Misc"):FindFirstChild("ViewModelRoot")
+        local saved = hidden.template or {}
+        hidden.template = saved
+        local function findScale(mesh)
+            -- shown first: 0,0,0,1,1,1 alone could be another field
+            for _, scale in ipairs({0.45, 0}) do
+                for off = 0xA0, 0xD0, 4 do
+                    local match = true
+                    for i = 0, 5 do
+                        local ok, v = pcall(mrd, "float", mesh.Address + off + i * 4)
+                        if not ok or type(v) ~= "number" or not (math.abs(v - (i < 3 and scale or 1)) < 1e-3) then
+                            match = false
+                            break
+                        end
+                    end
+                    -- hidden: VertexColor alone, or any longer run of ones, isn't it
+                    if match and scale == 0 then
+                        for i = 6, 8 do
+                            local ok, v = pcall(mrd, "float", mesh.Address + off + i * 4)
+                            match = not ok or type(v) ~= "number" or not (math.abs(v - 1) < 1e-3)
+                            if match then break end
+                        end
+                    end
+                    if match then return mesh.Address + off, scale end
+                end
+            end
+        end
+        for _, armName in ipairs({"LeftArm", "RightArm"}) do
+            local arm = root:FindFirstChild(armName)
+            local mesh = arm and arm:FindFirstChild("Mesh")
+            if mesh and mesh.ClassName ~= "SpecialMesh" then mesh = nil end
+            -- a replaced template: the saved address is no longer its field
+            if mesh and saved[armName] and saved[armName].mesh ~= mesh.Address then saved[armName] = nil end
+            local sc = saved[armName]
+            if mesh and not sc then
+                local at, scale = findScale(mesh)
+                if at and hideTemplate then
+                    saved[armName] = {at, 0.45, 0.45, 0.45, mesh = mesh.Address}
+                    if not setScaleAt(at, 0, 0, 0) then
+                        setScaleAt(at, 0.45, 0.45, 0.45)
+                        saved[armName] = nil
+                    end
+                elseif at and scale == 0 then
+                    setScaleAt(at, 0.45, 0.45, 0.45)
+                end
+            elseif mesh and not hideTemplate and setScaleAt(sc[1], sc[2], sc[3], sc[4]) then
+                saved[armName] = nil
+            end
+            if saved[armName] then templateHidden = true end
+
+            local wrapped = root:FindFirstChild(armName .. "Wrapped")
+            if wrapped and wrapped.ClassName == "MeshPart" then
+                if hideTemplate and wrapped.Size.X > 0.01 then
+                    pcall(function() wrapped.Size = TINY end)
+                elseif not hideTemplate and wrapped.Size.X <= 0.01 then
+                    pcall(function() wrapped.Size = ARM_SIZE end)
+                end
+            end
+        end
+    end)
+    if hidden.template and not next(hidden.template) then hidden.template = nil end
     -- Also runs with nothing set while arms hidden earlier are still out there,
     -- so they come back as their weapons are equipped.
     if any or hidden.any then
@@ -6074,7 +6405,10 @@ local function applyNoHandsEffect()
         end)
         _G.__RIVALS_NOHANDS_CONN = conn
         pcall(pass)
-        if any then
+        if hideTemplate then
+            print(templateHidden and "[RivalsSkinChanger] No hands: every weapon - only you see it"
+                or "[RivalsSkinChanger] No hands: couldn't find the arm template on this Roblox build")
+        elseif any then
             local names = {}
             for k, v in pairs(conf) do if v == true then names[#names + 1] = k == "all" and "every weapon" or k end end
             table.sort(names)
@@ -7019,7 +7353,7 @@ function Delta.plan(nextState)
     for k, v in pairs(nextState.groups) do if Delta.last.groups[k] ~= v then changed[k] = true end end
     for k in pairs(Delta.pending or {}) do changed[k] = true end
     local function own(node, group)
-        if not group or group == "shared-script-folder" then return end
+        if not node or not group or group == "shared-script-folder" then return end
         owners[node] = owners[node] or {}
         owners[node][group] = true
     end
@@ -7071,7 +7405,7 @@ function Delta.restore(changed)
     for i = #nameCopies, 1, -1 do
         local r = nameCopies[i]
         if r.group and changed[r.group] then
-            wr(r[1], r[2])
+            if not r.data then wr(r[1], r[2]) end
             if r.data then Delta.dataSlots[r[1]] = nil end
             table.remove(nameCopies, i)
         end
@@ -7088,12 +7422,26 @@ function Delta.restore(changed)
     end
 end
 
+-- Said when something taken out of the config still has its data in place.
+-- With changed, only for what this apply took out.
+function Delta.notice(groups, changed)
+    local writes = _G.__RSC_DATA_WRITES
+    if type(writes) ~= "table" or writes.job ~= game.JobId then return end
+    for slot, w in pairs(writes) do
+        if slot ~= "job" and not groups[w[3]] and (not changed or changed[w[3]]) and rd(slot) == w[2] then
+            print("[RivalsSkinChanger] Animations, icons and wraps go back to default after you rejoin")
+            return
+        end
+    end
+end
+
 -- This state owns the captured helpers and is replaced on a full engine start.
 do
     local owner = _G.__RIVALS_SKIN_CHANGER_STATE
     local jobId, gameAddress = game.JobId, game.Address
     owner.deltaVersion = "4.1"
     Delta.last = Delta.snapshot(Delta.text or "")
+    Delta.notice(Delta.last.groups)
     if #(_G.__RSC_PROBLEMS or {}) > 0 then
         Delta.pending = {}
         for k in pairs(Delta.last.groups) do Delta.pending[k] = true end
@@ -7155,8 +7503,8 @@ do
                 assert(not rejected, note or "Skybox was not applied")
             end
             if changed.lighting or (changed.skybox and (configLighting.preset or ""):lower() == "match") then
-
-                applyLighting(configLighting, dictCache)
+                local applied, note = applyLighting(configLighting, dictCache)
+                if note then print("[RivalsSkinChanger] Lighting: " .. note) end
             end
             if changed.sounds then
                 local _, note = applySounds(configSounds)
@@ -7180,6 +7528,7 @@ do
             if changed.buttons or (changed.skybox and uses(_G.__RSC_BTN_CFG, "sky")) then Delta.buttons() end
             assert(not Delta.writeError, Delta.writeError)
             assert(#(_G.__RSC_PROBLEMS or {}) == 0, "Some changes did not finish; see console and press Apply to retry.")
+            Delta.notice(nextState.groups, changed)
             Delta.last, Delta.pending = nextState, nil
         end)
         wr, mwr = previousWr, previousMwr
